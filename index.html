@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="app-version" content="0.1.4">
+<meta name="app-version" content="0.1.5">
 <meta name="theme-color" content="#2f4a3a">
 <title>Rangitata Barn</title>
 <link rel="manifest" href="manifest.webmanifest">
@@ -112,7 +112,7 @@ textarea{min-height:70px;resize:vertical}
 <div class="modal-bg" id="modal-bg" onclick="if(event.target===this)closeModal()"><div class="modal" id="modal"></div></div>
 
 <script>
-const APP_VERSION = '0.1.4';
+const APP_VERSION = '0.1.5';
 const LS_RECORDS = 'pfebarn_records_v1';
 const LS_PENDING = 'pfebarn_pending_v1';
 const LS_SETTINGS = 'pfebarn_settings_v1';
@@ -194,6 +194,9 @@ const SEED_SETS=[
   {ts:'2026-11-25T00:00:00.000Z', note:'Apsley Farm (Don McKenzie), ASD 24 Nov 2026, 80-100 kg',
    pens:[['Pen 12',12,'2026-11-24','pen12']],
    moves:[['seed3-1','Pen 12','2026-11-24',95]]},
+  {ts:'2026-11-30T00:00:00.000Z', note:'Alex Mckenzie, Philip St (NAIT 13062323), moved 26 Nov 2026, NAIT confirmed 27 Nov',
+   pens:[],
+   moves:[['seed4-1','Pen 12','2026-11-26',10]]},
 ];
 function seedIfEmpty(){
   let added=false;
