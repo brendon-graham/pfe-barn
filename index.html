@@ -112,7 +112,7 @@ textarea{min-height:70px;resize:vertical}
 <div class="modal-bg" id="modal-bg" onclick="if(event.target===this)closeModal()"><div class="modal" id="modal"></div></div>
 
 <script>
-const APP_VERSION = '0.1.5';
+const APP_VERSION = '0.1.6';
 const LS_RECORDS = 'pfebarn_records_v1';
 const LS_PENDING = 'pfebarn_pending_v1';
 const LS_SETTINGS = 'pfebarn_settings_v1';
@@ -129,11 +129,12 @@ const RATIONS = [
   {name:'Veal 3', days:35, kg:{silage:0, straw:0.32643678160919537, corn:3.1501149425287363, pellets:4.5791011235955041}},
   {name:'Veal 4', days:35, kg:{silage:0, straw:0.3724137931034483, corn:4.9903448275862052, pellets:3.858876404494382}},
 ];
-const BUNK = {clean:'Licked clean', target:'~10% left', heavy:'Lots left'};
+const BUNK = {clean:'Licked clean', target:'~10% left', heavy:'More than 10% left'};
 const SIGNS = ['Scours','Coughing / breathing','Off feed','Lame','Bloat','Navel / joint','Dull / flat','Other'];
 const CAUSES = ['Scours','Pneumonia','Bloat','Injury','Put down','Found dead - unknown','Other'];
 const HEALTH_TYPES = {sick:'Sick', treated:'Treated', isolation:'To isolation', recovered:'Recovered', dead:'Dead'};
-const LIFT_STEP = 5;
+const LIFT_STEP = 5;          // each bunk score moves the pen's rate this many %
+const LIFT_MIN = -20, LIFT_MAX = 50; // rate limits vs Rob's plan
 
 /* ---------- storage ---------- */
 let memStore = {};
@@ -222,10 +223,11 @@ function penHead(pen,date){
   live('health').forEach(r=>{const e=r.body; if(e.type==='dead'&&e.pen===pen&&e.date<=date)h-=1;});
   return Math.max(0,h);
 }
+function fmtLift(p,none){return p>0?'+'+p+'%':p<0?p+'%':(none??'none');}
 function totalHead(date){return pens().reduce((s,p)=>s+penHead(p.name,date),0);}
-function penLift(pen,date){
+function penLift(pen,date,skipId){
   let best=null;
-  live('lift').forEach(r=>{const l=r.body; if(l.pen!==pen||l.date>date)return;
+  live('lift').forEach(r=>{const l=r.body; if(r.id===skipId||l.pen!==pen||l.date>date)return;
     if(!best||l.date>best.date||(l.date===best.date&&r.updatedAt>best._ts))best=Object.assign({_ts:r.updatedAt},l);});
   return best?+best.pct||0:0;
 }
@@ -363,15 +365,15 @@ function renderToday(){
   plan.pens.forEach(p=>{ if(p.nextDate&&p.head>0){const d=daysBetween(feedDate,p.nextDate); if(d>=0&&d<=7&&p.nextName)h+=`<div class="alert warn"><b>${esc(p.pen)}</b> moves to <b>${esc(p.nextName)}</b> on ${fmtDay(p.nextDate)}${d===0?' (today)':' (in '+d+' day'+(d===1?'':'s')+')'}.${/Veal 2/.test(p.nextName)?' Corn starts - check the corn bunks are ready.':''}</div>`;} });
 
   // Step 1: bunks
-  h+=`<div class="card"><h2>1. Check bunks</h2><div class="small muted" style="margin:-4px 0 10px">Before feeding. Target is about 10% left.</div>`;
+  h+=`<div class="card"><h2>1. Check bunks</h2><div class="small muted" style="margin:-4px 0 10px">Before feeding. Target is about 10% left. Licked clean puts the pen up ${LIFT_STEP}%. More than 10% left takes it down ${LIFT_STEP}%. Today's drop changes straight away.</div>`;
   plan.pens.filter(p=>p.head>0).forEach(p=>{
     const b=draft.bunk[p.pen]; const pb=prevBunk(p.pen,feedDate);
-    h+=`<div class="pen"><div class="row"><h3>${esc(p.pen)}</h3><span class="small muted">${p.head} calves${p.lift?` · lift <b>+${p.lift}%</b>`:''}</span></div>
+    h+=`<div class="pen"><div class="row"><h3>${esc(p.pen)}</h3><span class="small muted">${p.head} calves · rate <b>${fmtLift(p.lift,'plan')}</b></span></div>
       <div class="seg">${Object.entries(BUNK).map(([k,v])=>`<button class="${k}${b===k?' on':''}" onclick="setBunk('${esc(p.pen)}','${k}')">${v}</button>`).join('')}</div>`;
-    const liftedToday=live('lift').some(r=>r.body.pen===p.pen&&r.body.date===feedDate);
-    if(b==='clean'&&pb==='clean'&&liftedToday)h+=`<div class="small" style="margin-top:6px;color:var(--ok);font-weight:600">Lift set today: +${p.lift}%</div>`;
-    else if(b==='clean'&&pb==='clean')h+=`<div class="alert ok" style="margin:8px 0 0"><div class="row"><span>Cleaned up 2 days running.</span><button class="btn sm primary" onclick="quickLift('${esc(p.pen)}',${LIFT_STEP})">Lift +${LIFT_STEP}%</button></div></div>`;
-    if(b==='heavy'&&pb==='heavy')h+=`<div class="alert warn" style="margin:8px 0 0">Feed left 2 days running. Text Brendon. Do not cut the feed without his OK.</div>`;
+    const auto=records[autoLiftId(p.pen,feedDate)];
+    if(auto&&!auto.deleted){const base=penLift(p.pen,feedDate,auto.id);const ch=auto.body.pct-base;
+      h+=`<div class="small" style="margin-top:6px;font-weight:600;color:${ch<0?'#b45309':'var(--ok)'}">${ch>0?'Rate up '+ch+'%':ch<0?'Rate down '+(-ch)+'%':'Rate at the '+(auto.body.pct>=LIFT_MAX?'top':'bottom')+' limit, no change'} - now ${fmtLift(auto.body.pct,'plan')}</div>`;}
+    if(b==='heavy'&&pb==='heavy')h+=`<div class="alert warn" style="margin:8px 0 0">Feed left 2 days running. Check the calves in this pen are well and tell Brendon.</div>`;
     h+=`</div>`;
   });
   h+=`</div>`;
@@ -392,10 +394,10 @@ function renderToday(){
 
   // Step 3: drop per pen
   if(plan.loads.length){
-    h+=`<div class="card"><h2>3. Drop per pen</h2><div class="tablewrap"><table><tr><th>Pen</th><th>Calves</th><th>Lift</th><th>Ration</th><th>Drop kg</th></tr>`;
+    h+=`<div class="card"><h2>3. Drop per pen</h2><div class="tablewrap"><table><tr><th>Pen</th><th>Calves</th><th>Rate</th><th>Ration</th><th>Drop kg</th></tr>`;
     let tH=0,tK=0;
     plan.pens.filter(p=>p.head>0).forEach(p=>{tH+=p.head;tK+=p.planTotal;
-      h+=`<tr><td>${esc(p.pen)}</td><td>${p.head}</td><td>${p.lift?'+'+p.lift+'%':'-'}</td><td>${esc(p.ration)}</td><td><b>${fmtKg(r5(p.planTotal))}</b></td></tr>`;});
+      h+=`<tr><td>${esc(p.pen)}</td><td>${p.head}</td><td>${fmtLift(p.lift,'-')}</td><td>${esc(p.ration)}</td><td><b>${fmtKg(r5(p.planTotal))}</b></td></tr>`;});
     h+=`<tr class="total"><td>Total</td><td>${tH}</td><td></td><td></td><td>${fmtKg(r5(tK))}</td></tr></table></div></div>`;
   }
 
@@ -405,13 +407,22 @@ function renderToday(){
   document.getElementById('view-today').innerHTML=h;
 }
 function setFeedDate(v){if(!v)return;feedDate=v;draft=null;renderToday();}
-function setBunk(pen,k){draft.bunk[pen]=draft.bunk[pen]===k?undefined:k;renderToday();}
-function setActual(ration,f,v){if(!draft.actual[ration])draft.actual[ration]={};if(v===''||isNaN(+v))delete draft.actual[ration][f];else draft.actual[ration][f]=+v;}
-function quickLift(pen,step){
-  const cur=penLift(pen,feedDate);
-  putRecord('lift','lift:'+uid(),feedDate,{pen,date:feedDate,pct:cur+step,note:'Bunk licked clean 2 days running',by:settings.user});
-  renderAll();
+function autoLiftId(pen,date){return 'lift:auto:'+pen+':'+date;}
+// Each bunk score sets the pen's rate for that day: licked clean = up a step, more than 10% left = down a step.
+// One auto record per pen per day, so changing or clearing the score redoes it rather than stacking.
+function setBunk(pen,k){
+  draft.bunk[pen]=draft.bunk[pen]===k?undefined:k;
+  const score=draft.bunk[pen]; const id=autoLiftId(pen,feedDate);
+  const step=score==='clean'?LIFT_STEP:score==='heavy'?-LIFT_STEP:0;
+  if(!step){ if(records[id]&&!records[id].deleted)deleteRecord(id); }
+  else{
+    const base=penLift(pen,feedDate,id);
+    const pct=Math.min(LIFT_MAX,Math.max(LIFT_MIN,base+step));
+    putRecord('lift',id,feedDate,{pen,date:feedDate,pct,note:score==='clean'?'Auto: bunk licked clean':'Auto: more than 10% left',by:settings.user,auto:true});
+  }
+  renderToday();
 }
+function setActual(ration,f,v){if(!draft.actual[ration])draft.actual[ration]={};if(v===''||isNaN(+v))delete draft.actual[ration][f];else draft.actual[ration][f]=+v;}
 function saveFeed(){
   const plan=buildPlan(feedDate);
   const missing=plan.pens.filter(p=>p.head>0&&!draft.bunk[p.pen]).map(p=>p.pen);
@@ -440,9 +451,9 @@ function renderPens(){
     const pen=pens().find(x=>x.name===p.pen);
     h+=`<div class="card"><div class="row"><h3>${esc(p.pen)}</h3><span class="tag">${p.head} calves</span></div>
       <div class="small muted">${esc(p.ration)} · day ${p.day>0?p.day:'-'} on feed${p.nextDate&&p.nextName?` · ${esc(p.nextName)} from ${fmtDay(p.nextDate)}`:''}</div>
-      <div class="small muted">Lift: <b>${p.lift?'+'+p.lift+'%':'none'}</b> · plan ${fmtKg(r5(p.planTotal))} kg/day${p.head?` · ${(p.planTotal/p.head).toFixed(2)} kg/calf`:''}</div>
+      <div class="small muted">Rate: <b>${fmtLift(p.lift,'plan')}</b> · plan ${fmtKg(r5(p.planTotal))} kg/day${p.head?` · ${(p.planTotal/p.head).toFixed(2)} kg/calf`:''}</div>
       <div class="grid2" style="margin-top:10px">
-        <button class="btn" onclick="openLiftModal('${esc(p.pen)}')">Change lift</button>
+        <button class="btn" onclick="openLiftModal('${esc(p.pen)}')">Change rate</button>
         <button class="btn" onclick="openMoveModal('${esc(p.pen)}')">Calves in / out</button>
       </div>
       <div style="margin-top:8px"><button class="btn sm" onclick="openPenHistory('${esc(p.pen)}')">History</button> <button class="btn sm" onclick="openPenModal('${esc(p.pen)}')">Edit pen</button></div>
@@ -477,18 +488,17 @@ function savePen(isEdit){
 }
 function openLiftModal(pen){
   const cur=penLift(pen,todayStr());
-  openModal(`<h3>Lift for ${esc(pen)}</h3>
-    <div class="small muted">Lift is the same % on every feed for this pen. Never change the mix. Cutting back needs Brendon's OK.</div>
-    <label>Lift now</label><div class="big">${cur?'+'+cur+'%':'none'}</div>
-    <label>New lift %</label><div class="chips" id="lm-chips">${[0,5,10,15,20,25,30].map(v=>`<button class="chip${v===cur?' on':''}" onclick="document.getElementById('lm-pct').value=${v};document.querySelectorAll('#lm-chips .chip').forEach(c=>c.classList.remove('on'));this.classList.add('on')">${v?'+'+v+'%':'None'}</button>`).join('')}</div>
+  openModal(`<h3>Rate for ${esc(pen)}</h3>
+    <div class="small muted">Rate is the same % on every feed for this pen. Never change the mix. The bunk score moves it ${LIFT_STEP}% each day - only use this to override.</div>
+    <label>Rate now</label><div class="big">${fmtLift(cur,'plan')}</div>
+    <label>New rate %</label><div class="chips" id="lm-chips">${[-10,-5,0,5,10,15,20,25,30].map(v=>`<button class="chip${v===cur?' on':''}" onclick="document.getElementById('lm-pct').value=${v};document.querySelectorAll('#lm-chips .chip').forEach(c=>c.classList.remove('on'));this.classList.add('on')">${fmtLift(v,'Plan')}</button>`).join('')}</div>
     <input id="lm-pct" type="number" inputmode="numeric" value="${cur}" style="margin-top:8px">
     <label>From date</label><input id="lm-date" type="date" value="${todayStr()}">
-    <label>Why</label><input id="lm-note" placeholder="e.g. licked clean 2 days">
+    <label>Why</label><input id="lm-note" placeholder="e.g. calves off feed">
     <div class="actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="saveLift('${esc(pen)}',${cur})">Save</button></div>`);
 }
 function saveLift(pen,cur){
-  const pct=+document.getElementById('lm-pct').value; if(isNaN(pct)||pct<0||pct>100)return alert('Lift must be 0 to 100%');
-  if(pct<cur&&!confirm('This cuts the feed for '+pen+'. Has Brendon OK\'d it?'))return;
+  const pct=+document.getElementById('lm-pct').value; if(isNaN(pct)||pct<LIFT_MIN||pct>LIFT_MAX)return alert('Rate must be '+LIFT_MIN+'% to +'+LIFT_MAX+'%');
   const d=document.getElementById('lm-date').value||todayStr();
   putRecord('lift','lift:'+uid(),d,{pen,date:d,pct,note:document.getElementById('lm-note').value.trim(),by:settings.user});
   closeModal();
@@ -519,7 +529,7 @@ function openPenHistory(pen){
   live('move').forEach(r=>{const m=r.body; if(m.pen!==pen&&m.toPen!==pen)return;
     const lbl=m.type==='in'?`+${m.head} in`:m.type==='out'?`-${m.head} out`:(m.pen===pen?`-${m.head} to ${m.toPen}`:`+${m.head} from ${m.pen}`);
     ev.push({date:m.date,text:lbl+(m.note?' · '+m.note:''),id:r.id});});
-  live('lift').forEach(r=>{const l=r.body; if(l.pen===pen)ev.push({date:l.date,text:`Lift set to ${l.pct?'+'+l.pct+'%':'none'}${l.note?' · '+l.note:''}`,id:r.id});});
+  live('lift').forEach(r=>{const l=r.body; if(l.pen===pen)ev.push({date:l.date,text:`Rate set to ${fmtLift(l.pct,'plan')}${l.note?' · '+l.note:''}`,id:r.id});});
   live('health').forEach(r=>{const e=r.body; if(e.pen===pen&&e.type==='dead')ev.push({date:e.date,text:`-1 died${e.tag?' ('+e.tag+')':''}`,id:null});});
   ev.sort((a,b)=>b.date.localeCompare(a.date));
   openModal(`<h3>${esc(pen)} history</h3>${ev.length?ev.map(e=>`<div class="list-item row"><div><b>${fmtDay(e.date)}</b><div class="small">${esc(e.text)}</div></div>${e.id?`<button class="btn sm danger" onclick="if(confirm('Delete this entry?')){deleteRecord('${e.id}');openPenHistory('${esc(pen)}')}">Delete</button>`:''}</div>`).join(''):'<div class="empty">Nothing yet.</div>'}
@@ -651,7 +661,7 @@ function csvRows(from,to){
       if(!v.head)return; const g=v.batch||'barn';
       if(!groups[g])groups[g]={ration:new Set(),kg:Object.fromEntries(FEEDS.map(f=>[f,0])),head:0,bunk:[],lift:[]};
       const G=groups[g]; G.ration.add(v.ration); G.head+=v.head; FEEDS.forEach(f=>G.kg[f]+=v.actual?.[f]||0);
-      if(v.bunk)G.bunk.push(p.replace('Pen ','P')+' '+v.bunk); if(v.lift)G.lift.push(p.replace('Pen ','P')+' +'+v.lift);
+      if(v.bunk)G.bunk.push(p.replace('Pen ','P')+' '+v.bunk); if(v.lift)G.lift.push(p.replace('Pen ','P')+' '+fmtLift(v.lift));
     });
     Object.entries(groups).forEach(([g,G])=>out.push([fr.date,g,[...G.ration].join('/'),...FEEDS.map(f=>Math.round(G.kg[f])),G.head,G.bunk.join('; '),G.lift.join('; '),fr.notes||'',fr.by||'']));
   });
