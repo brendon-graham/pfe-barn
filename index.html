@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="app-version" content="0.1.8">
+<meta name="app-version" content="0.1.9">
 <meta name="theme-color" content="#2f4a3a">
 <title>Rangitata Barn</title>
 <link rel="manifest" href="manifest.webmanifest">
@@ -112,7 +112,7 @@ textarea{min-height:70px;resize:vertical}
 <div class="modal-bg" id="modal-bg" onclick="if(event.target===this)closeModal()"><div class="modal" id="modal"></div></div>
 
 <script>
-const APP_VERSION = '0.1.8';
+const APP_VERSION = '0.1.9';
 const LS_RECORDS = 'pfebarn_records_v1';
 const LS_PENDING = 'pfebarn_pending_v1';
 const LS_SETTINGS = 'pfebarn_settings_v1';
@@ -129,6 +129,9 @@ const RATIONS = [
   {name:'Veal 3', days:35, kg:{silage:0, straw:0.32643678160919537, corn:3.1501149425287363, pellets:4.5791011235955041}},
   {name:'Veal 4', days:35, kg:{silage:0, straw:0.3724137931034483, corn:4.9903448275862052, pellets:3.858876404494382}},
 ];
+// Early ration starts set by Brendon: pen -> {ration: first day on it}. Rations after it keep Rob's day numbers.
+// 22 Dec 2026: Pens 7-11 onto Veal 2 from 23 Dec (day 45, 5 days early), so all pens but Pen 12 feed one Veal 2 mix.
+const RATION_STARTS = Object.fromEntries(['Pen 7','Pen 8','Pen 9','Pen 10','Pen 11'].map(p=>[p,{'Veal 2':'2026-12-23'}]));
 const BUNK = {clean:'Licked clean', target:'~10% left', heavy:'More than 10% left'};
 const SIGNS = ['Scours','Coughing / breathing','Off feed','Lame','Bloat','Navel / joint','Dull / flat','Other'];
 const CAUSES = ['Scours','Pneumonia','Bloat','Injury','Put down','Found dead - unknown','Other'];
@@ -231,13 +234,16 @@ function penLift(pen,date,skipId){
     if(!best||l.date>best.date||(l.date===best.date&&r.updatedAt>best._ts))best=Object.assign({_ts:r.updatedAt},l);});
   return best?+best.pct||0:0;
 }
-function rationFor(dayOne,date){
+function rationFor(dayOne,date,starts){
   const day=daysBetween(dayOne,date)+1;
   if(day<1)return {name:'Not started',day,kg:null,nextName:RATIONS[0].name,nextDate:dayOne};
-  let end=0;
-  for(let i=0;i<RATIONS.length;i++){
-    end+=RATIONS[i].days;
-    if(day<=end){const nx=RATIONS[i+1];return {name:RATIONS[i].name,day,kg:RATIONS[i].kg,nextName:nx?nx.name:'Finish (day 154)',nextDate:addDays(dayOne,end)};}
+  // First day of each ration: Rob's day numbers, unless an early start is set for this pen.
+  let s=0; const first=RATIONS.map(r=>{const d=addDays(dayOne,s); s+=r.days; return (starts&&starts[r.name])||d;});
+  const finish=addDays(dayOne,s);
+  if(date<finish){
+    let i=0; for(let j=0;j<RATIONS.length;j++) if(first[j]<=date) i=j;
+    const nx=RATIONS[i+1];
+    return {name:RATIONS[i].name,day,kg:RATIONS[i].kg,nextName:nx?nx.name:'Finish (day 154)',nextDate:nx?first[i+1]:finish};
   }
   const last=RATIONS[RATIONS.length-1];
   return {name:last.name+' (past day 154)',day,kg:last.kg,nextName:null,nextDate:null};
@@ -247,7 +253,7 @@ function rationFor(dayOne,date){
 function buildPlan(date){
   const penRows=[]; const loads={};
   pens().forEach(p=>{
-    const head=penHead(p.name,date); const lift=penLift(p.name,date); const rat=rationFor(p.dayOne,date);
+    const head=penHead(p.name,date); const lift=penLift(p.name,date); const rat=rationFor(p.dayOne,date,RATION_STARTS[p.name]);
     const kg={}; FEEDS.forEach(f=>kg[f]=rat.kg?rat.kg[f]*head*(1+lift/100):0);
     const total=FEEDS.reduce((s,f)=>s+kg[f],0);
     penRows.push({pen:p.name,head,lift,ration:rat.name,day:rat.day,batch:p.batch||'',plan:kg,planTotal:total,nextName:rat.nextName,nextDate:rat.nextDate});
