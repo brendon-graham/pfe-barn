@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="app-version" content="0.1.10">
+<meta name="app-version" content="0.2.0">
 <meta name="theme-color" content="#2f4a3a">
 <title>Rangitata Barn</title>
 <link rel="manifest" href="manifest.webmanifest">
@@ -96,6 +96,7 @@ textarea{min-height:70px;resize:vertical}
 <main>
   <section class="view on" id="view-today"></section>
   <section class="view" id="view-pens"></section>
+  <section class="view" id="view-stock"></section>
   <section class="view" id="view-health"></section>
   <section class="view" id="view-tally"></section>
   <section class="view" id="view-settings"></section>
@@ -104,6 +105,7 @@ textarea{min-height:70px;resize:vertical}
 <nav>
   <button data-tab="today" class="on" onclick="showTab('today')">Feed</button>
   <button data-tab="pens" onclick="showTab('pens')">Pens</button>
+  <button data-tab="stock" onclick="showTab('stock')">Stock</button>
   <button data-tab="health" onclick="showTab('health')">Health</button>
   <button data-tab="tally" onclick="showTab('tally')">Tally</button>
   <button data-tab="settings" onclick="showTab('settings')">Settings</button>
@@ -112,7 +114,7 @@ textarea{min-height:70px;resize:vertical}
 <div class="modal-bg" id="modal-bg" onclick="if(event.target===this)closeModal()"><div class="modal" id="modal"></div></div>
 
 <script>
-const APP_VERSION = '0.1.10';
+const APP_VERSION = '0.2.0';
 const LS_RECORDS = 'pfebarn_records_v1';
 const LS_PENDING = 'pfebarn_pending_v1';
 const LS_SETTINGS = 'pfebarn_settings_v1';
@@ -136,6 +138,13 @@ const BUNK = {clean:'Licked clean', target:'~10% left', heavy:'More than 10% lef
 const SIGNS = ['Scours','Coughing / breathing','Off feed','Lame','Bloat','Navel / joint','Dull / flat','Other'];
 const CAUSES = ['Scours','Pneumonia','Bloat','Injury','Put down','Found dead - unknown','Other'];
 const HEALTH_TYPES = {sick:'Sick', treated:'Treated', isolation:'To isolation', recovered:'Recovered', dead:'Dead'};
+// Feed stock on site. Counted in `unit`, held in kg. `order` = who the alert says to call.
+const STOCK_FEEDS = {
+  pellets:{unit:'t', unitKg:1000, order:'Tell Rob to order'},
+  corn:{unit:'t', unitKg:1000, order:'Tell Rob to order'},
+  straw:{unit:'bales', unitKg:411, order:'Order from Hayden Mackenzie'}, // 411 kg = average of the 51 bales on INV-15875
+};
+const STOCK_ALERT_DAYS = 10;  // Brendon, 23 Dec 2026. Can be changed per feed on the Stock tab.
 const LIFT_STEP = 5;          // each bunk score moves the pen's rate this many %
 const LIFT_MIN = -20, LIFT_MAX = 50; // rate limits vs Rob's plan
 
@@ -265,6 +274,72 @@ function buildPlan(date){
 }
 function feedRecord(date){const r=records['feed:'+date];return r&&!r.deleted?r.body:null;}
 
+/* ---------- feed stock model ----------
+   On hand = last count + deliveries since - feed fed since. Days left runs the feed plan forward day by day,
+   so ration changes, calf numbers and pen rates are all in it. Royal runs this same code on the farm box
+   (ai-brain rangitata-barn/feed-log/feed_stock.mjs), so keep it free of page code. */
+function stockRecs(feed,type){return live('stock').map(r=>Object.assign({_id:r.id},r.body)).filter(b=>b.feed===feed&&b.type===type);}
+function stockAlertDays(feed){const r=records['stock:cfg:'+feed];return r&&!r.deleted&&+r.body.days>0?+r.body.days:STOCK_ALERT_DAYS;}
+function seasonEnd(date){return pens().filter(p=>penHead(p.name,date)>0).map(p=>addDays(p.dayOne,RATIONS.reduce((s,r)=>s+r.days,0)-1)).sort().pop()||date;}
+function stockPosition(feed,today,planCache){
+  const cache=planCache||{};
+  const planKg=d=>{const pl=cache[d]||(cache[d]=buildPlan(d));return pl.loads.reduce((s,l)=>s+l.plan[feed],0);};
+  const alertDays=stockAlertDays(feed);
+  const later=(a,b)=>a.date===b.date?String(a.at)>String(b.at):a.date>b.date;
+  const count=stockRecs(feed,'count').filter(c=>c.date<=today).reduce((b,c)=>!b||later(c,b)?c:b,null);
+  const ins=stockRecs(feed,'in');
+  const got=new Set(ins.map(i=>i.orderId).filter(Boolean));
+  const orders=stockRecs(feed,'order').filter(o=>!got.has(o._id)).sort((a,b)=>a.date.localeCompare(b.date));
+  const out={feed,alertDays,orders,count,level:'nocount'};
+  if(!count)return out;
+  let kg=count.kg, missing=0;
+  const since=ins.filter(i=>i.date<=today&&later(i,count));
+  since.forEach(i=>kg+=i.kg);
+  for(let d=count.fed?addDays(count.date,1):count.date;d<=today;d=addDays(d,1)){
+    const fr=feedRecord(d);
+    if(fr)kg-=(fr.loads||[]).reduce((s,l)=>s+(+(l.actual||{})[feed]||0),0);
+    else if(d<today){kg-=planKg(d);missing++;}   // nothing saved that day: take the plan off, so stock is not overstated
+  }
+  const fedToday=!!feedRecord(today)||(count.date===today&&count.fed);
+  const first=fedToday?addDays(today,1):today, end=seasonEnd(today);
+  const run=withOrders=>{   // full days of feed left, first short day
+    let left=Math.max(0,kg), days=0, used=0;
+    for(let d=first;d<=end;d=addDays(d,1)){
+      if(withOrders)orders.forEach(o=>{if(o.date>=today&&addDays(o.date,1)===d)left+=o.kg;}); // usable the day after it lands
+      const need=planKg(d);
+      if(need>left+0.5)return {days,out:d,used};
+      left-=need; used+=need; days++;
+    }
+    return {days,out:null,used};
+  };
+  const now=run(false), withO=run(true);
+  let toFinish=0; for(let d=first;d<=end;d=addDays(d,1))toFinish+=planKg(d);
+  const low=r=>r.out!==null&&r.days<=alertDays;
+  Object.assign(out,{kg,missing,delivered:since.reduce((s,i)=>s+i.kg,0),days:now.days,runsOut:now.out,daysWithOrders:withO.days,runsOutWithOrders:withO.out,
+    nextDayKg:planKg(first),orderBy:now.out?addDays(first,Math.max(0,now.days-alertDays)):null,end,toFinishKg:toFinish,shortToFinishKg:Math.max(0,toFinish-Math.max(0,kg)),
+    overdue:orders.filter(o=>o.date<today),level:!low(now)?'ok':low(withO)?'order':'ordered'});
+  return out;
+}
+function stockQty(feed,kg,unitKg){const u=STOCK_FEEDS[feed];const q=kg/(unitKg||u.unitKg);return (u.unit==='bales'?Math.round(q*2)/2:Math.round(q*10)/10).toLocaleString('en-NZ')+' '+u.unit;}
+function stockMessage(p){
+  const f=FEED_NAMES[p.feed], u=STOCK_FEEDS[p.feed], uk=p.count?p.count.unitKg:0, dy=n=>n+' day'+(n===1?'':'s');
+  if(p.level==='nocount')return {title:f+': no count yet',body:'Count what is in the shed so the days left can be worked out.'};
+  if(p.kg<0)return {title:f+': count it again',body:'The feed log says more has been used than was counted in.'};
+  const late=p.orders.filter(o=>o.date>=(p.runsOut||'9999')).map(o=>stockQty(p.feed,o.kg,uk)+' due '+fmtDay(o.date)+' lands too late.');
+  const od=p.overdue.map(o=>stockQty(p.feed,o.kg,uk)+' was due '+fmtDay(o.date)+' and is not entered as delivered.');
+  const base=stockQty(p.feed,p.kg,uk)+' on hand.'+(p.runsOut?' First short day '+fmtDay(p.runsOut)+'.':' Enough to finish the season.');
+  if(p.level==='order'){
+    const topUp=p.daysWithOrders>p.days?' With what is on order it lasts '+dy(p.daysWithOrders)+'.':'';
+    return {title:f+': '+dy(p.days)+' left',body:[u.order+'.',base+topUp,...late,...od].join(' ')};
+  }
+  if(p.level==='ordered')return {title:f+': '+dy(p.days)+' left, more on order',body:[base,'Next: '+p.orders.filter(o=>!p.overdue.includes(o)).map(o=>stockQty(p.feed,o.kg,uk)+' due '+fmtDay(o.date)).join(', ')+'.',...od].join(' ')};
+  return {title:f+': '+(p.runsOut?dy(p.days)+' left':'enough to finish'),body:[base,...od].join(' ')};
+}
+function stockReport(today){
+  const cache={};
+  return Object.keys(STOCK_FEEDS).map(f=>{const p=stockPosition(f,today,cache);return Object.assign(p,{name:FEED_NAMES[f]},stockMessage(p));});
+}
+
 /* ---------- sync ---------- */
 let pushTimer=null, pushing=false, pollTimer=null;
 function schedulePush(){clearTimeout(pushTimer);pushTimer=setTimeout(pushNow,3000);renderSync();}
@@ -341,7 +416,7 @@ function showTab(t){
 }
 function renderAll(){
   document.getElementById('h-sub').textContent=fmtDay(todayStr())+' · '+totalHead(todayStr())+' calves';
-  ({today:renderToday,pens:renderPens,health:renderHealth,tally:renderTally,settings:renderSettings})[currentTab]();
+  ({today:renderToday,pens:renderPens,stock:renderStock,health:renderHealth,tally:renderTally,settings:renderSettings})[currentTab]();
   renderSync();
 }
 
@@ -369,6 +444,8 @@ function renderToday(){
   else if(feedDate!==todayStr())h+=`<div class="alert warn">No feed saved for ${fmtDay(feedDate)}. Fill it in from the clipboard if you have it.</div>`;
 
   plan.pens.forEach(p=>{ if(p.nextDate&&p.head>0){const d=daysBetween(feedDate,p.nextDate); if(d>=0&&d<=7&&p.nextName)h+=`<div class="alert warn"><b>${esc(p.pen)}</b> moves to <b>${esc(p.nextName)}</b> on ${fmtDay(p.nextDate)}${d===0?' (today)':' (in '+d+' day'+(d===1?'':'s')+')'}.${/Veal 2/.test(p.nextName)?' Corn starts - check the corn bunks are ready.':''}</div>`;} });
+
+  h+=stockAlertsHtml();
 
   // Step 1: bunks
   h+=`<div class="card"><h2>1. Check bunks</h2><div class="small muted" style="margin:-4px 0 10px">Before feeding. Target is about 10% left. Licked clean puts the pen up ${LIFT_STEP}%. More than 10% left takes it down ${LIFT_STEP}%. Today's drop changes straight away.</div>`;
@@ -539,6 +616,71 @@ function openPenHistory(pen){
   live('health').forEach(r=>{const e=r.body; if(e.pen===pen&&e.type==='dead')ev.push({date:e.date,text:`-1 died${e.tag?' ('+e.tag+')':''}`,id:null});});
   ev.sort((a,b)=>b.date.localeCompare(a.date));
   openModal(`<h3>${esc(pen)} history</h3>${ev.length?ev.map(e=>`<div class="list-item row"><div><b>${fmtDay(e.date)}</b><div class="small">${esc(e.text)}</div></div>${e.id?`<button class="btn sm danger" onclick="if(confirm('Delete this entry?')){deleteRecord('${e.id}');openPenHistory('${esc(pen)}')}">Delete</button>`:''}</div>`).join(''):'<div class="empty">Nothing yet.</div>'}
+    <div class="actions"><button class="btn" onclick="closeModal()">Close</button></div>`);
+}
+
+/* ---------- STOCK ---------- */
+function stockAlertsHtml(){
+  return stockReport(todayStr()).filter(p=>p.level==='order'||(p.kg<0)||(p.overdue||[]).length)
+    .map(p=>`<div class="alert ${p.level==='order'?'bad':'warn'}"><b>${esc(p.title)}</b>. ${esc(p.body)}</div>`).join('');
+}
+function renderStock(){
+  let h='';
+  stockReport(todayStr()).forEach(p=>{
+    const f=p.feed, c=p.count, tag=p.level==='order'?'bad':p.level==='ok'?'ok':'warn';
+    const label=p.level==='nocount'?'Count needed':p.level==='order'?'Order now':p.level==='ordered'?'On order':'OK';
+    h+=`<div class="card"><div class="row"><h3>${esc(p.name)}</h3><span class="tag ${tag}">${label}</span></div>`;
+    if(c){
+      h+=`<div class="grid2"><div><div class="big">${p.runsOut?p.days:'All'}</div><div class="small muted">${p.runsOut?'days left':'season covered'}</div></div>
+        <div><div class="big">${stockQty(f,p.kg,c.unitKg)}</div><div class="small muted">on hand (${fmtKg(p.kg)} kg)</div></div></div>
+        <div class="small" style="margin-top:8px">${esc(p.body)}</div>
+        <div class="small muted" style="margin-top:6px">Next feed uses ${fmtKg(p.nextDayKg)} kg.${p.runsOut&&p.level==='ok'?' Order by '+fmtDay(p.orderBy)+'.':''} To finish the season: ${stockQty(f,p.toFinishKg,c.unitKg)}. Counted ${fmtDay(c.date)}${c.by?' by '+esc(c.by):''}.</div>`;
+      if(p.missing)h+=`<div class="alert warn" style="margin:8px 0 0">${p.missing} day${p.missing>1?'s':''} with no feed saved since the count. The plan was taken off instead.</div>`;
+    }else h+=`<div class="small muted">${esc(p.body)}</div>`;
+    h+=`<div class="grid2" style="margin-top:10px"><button class="btn${c?'':' primary'}" onclick="openStockModal('${f}','count')">Count</button><button class="btn" onclick="openStockModal('${f}','in')">Delivery in</button>
+      <button class="btn" onclick="openStockModal('${f}','order')">Ordered</button><button class="btn" onclick="openStockHistory('${f}')">History</button></div>
+      <div style="margin-top:8px"><button class="btn sm" onclick="openStockDays('${f}')">Alert at ${p.alertDays} days</button></div></div>`;
+  });
+  h+=`<div class="card small muted">On hand = last count + deliveries - feed saved on the Feed tab. Recount once a week, spillage and feed that was not written down is not in it.</div>`;
+  document.getElementById('view-stock').innerHTML=h;
+}
+function openStockModal(feed,type){
+  const u=STOCK_FEEDS[feed], p=stockPosition(feed,todayStr()), uk=p.count?p.count.unitKg:u.unitKg, bales=u.unit==='bales';
+  const T={count:'Count',in:'Delivery in',order:'Ordered'}[type];
+  openModal(`<h3>${T} - ${FEED_NAMES[feed]}</h3>
+    <label>${type==='count'?'How much is there now':'How much'} (${u.unit==='t'?'tonnes':'bales'})</label><input id="sk-qty" type="number" inputmode="decimal" step="any" min="0">
+    ${bales?`<label>kg per bale</label><input id="sk-ukg" type="number" inputmode="numeric" value="${uk}">`:''}
+    <label>${type==='order'?'Due on':type==='count'?'Date counted':'Date delivered'}</label><input id="sk-date" type="date" value="${todayStr()}" ${type==='order'?`min="${todayStr()}"`:`max="${todayStr()}"`}>
+    ${type==='count'?`<label>Counted before or after that day's feed</label><select id="sk-fed"><option value="1">After feeding</option><option value="0">Before feeding</option></select>`:''}
+    ${type==='in'&&p.orders.length?`<label>Which order is this</label><select id="sk-order">${p.orders.map(o=>`<option value="${esc(o._id)}">${stockQty(feed,o.kg,uk)} due ${fmtDay(o.date)}</option>`).join('')}<option value="">Not one of these</option></select>`:''}
+    <label>Note${type==='in'?' (docket number)':''}</label><input id="sk-note">
+    <div class="actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="saveStock('${feed}','${type}')">Save</button></div>`);
+}
+function saveStock(feed,type){
+  const val=id=>{const e=document.getElementById(id);return e?e.value:'';};
+  const raw=val('sk-qty'), qty=+raw, unitKg=val('sk-ukg')?+val('sk-ukg'):STOCK_FEEDS[feed].unitKg, date=val('sk-date');
+  if(raw===''||!(qty>=0)||(type!=='count'&&!qty))return alert('Enter how much');
+  if(!(unitKg>0))return alert('Enter the kg per bale');
+  if(!date)return alert('Pick the date');
+  if(type!=='order'&&date>todayStr())return alert('That date is in the future');
+  if(STOCK_FEEDS[feed].unit==='t'&&qty>200&&!confirm(qty+' tonnes? This is tonnes, not kg.'))return;
+  const body={feed,type,date,qty,unitKg,kg:qty*unitKg,note:val('sk-note').trim(),by:settings.user,at:new Date().toISOString()};
+  if(type==='count')body.fed=val('sk-fed')==='1';
+  if(type==='in'&&val('sk-order'))body.orderId=val('sk-order');
+  putRecord('stock','stock:'+uid(),date,body); closeModal();
+}
+function openStockDays(feed){
+  openModal(`<h3>${FEED_NAMES[feed]} alert</h3><label>Warn when this many days are left</label><input id="sk-days" type="number" inputmode="numeric" min="1" max="60" value="${stockAlertDays(feed)}">
+    <div class="actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="saveStockDays('${feed}')">Save</button></div>`);
+}
+function saveStockDays(feed){
+  const days=Math.round(+document.getElementById('sk-days').value); if(!(days>=1&&days<=60))return alert('Between 1 and 60 days');
+  putRecord('stock','stock:cfg:'+feed,todayStr(),{feed,type:'cfg',days,by:settings.user}); closeModal();
+}
+function openStockHistory(feed){
+  const N={count:'Counted',in:'Delivered',order:'Ordered, due'};
+  const ev=['count','in','order'].flatMap(t=>stockRecs(feed,t)).sort((a,b)=>b.date.localeCompare(a.date)||String(b.at).localeCompare(String(a.at)));
+  openModal(`<h3>${FEED_NAMES[feed]} history</h3>${ev.length?ev.map(e=>`<div class="list-item row"><div><b>${N[e.type]} ${fmtDay(e.date)}</b><div class="small">${stockQty(feed,e.kg,e.unitKg)}${e.note?' · '+esc(e.note):''}${e.by?' · '+esc(e.by):''}</div></div><button class="btn sm danger" onclick="if(confirm('Delete this entry?')){deleteRecord('${esc(e._id)}');openStockHistory('${feed}')}">Delete</button></div>`).join(''):'<div class="empty">Nothing yet.</div>'}
     <div class="actions"><button class="btn" onclick="closeModal()">Close</button></div>`);
 }
 

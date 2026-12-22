@@ -11,7 +11,7 @@
  *  5. Any Code.gs change later: Deploy > Manage deployments > Edit > New version.
  *
  * Data model: one "Records" sheet, one row per record.
- *  kind = pen | move | lift | feed | health
+ *  kind = pen | move | lift | feed | health | stock
  *  body = JSON string of the record's fields
  *  Row-level upsert: newer updatedAt wins. Deletes are a deleted=true flag (tombstone), never row removal.
  */
